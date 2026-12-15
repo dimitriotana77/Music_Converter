@@ -2,7 +2,7 @@
 import tkinter as tk
 from tkinter import ttk, messagebox
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import urlparse, parse_qs
 import threading
 import queue
 
@@ -15,7 +15,6 @@ import imageio_ffmpeg
 # ==========================================
 
 APP_TITLE = "YouTube Music Converter"
-
 FFMPEG_PATH = imageio_ffmpeg.get_ffmpeg_exe()
 
 home = Path.home()
@@ -36,7 +35,12 @@ OUTPUT_FOLDER = DOCUMENTS / "Music_MP3"
 OUTPUT_FOLDER.mkdir(parents=True, exist_ok=True)
 
 events = queue.Queue()
+
 busy = False
+checking = False
+
+checked_link = None
+request_version = 0
 
 
 # ==========================================
@@ -67,90 +71,192 @@ def valid_link(link):
 
 
 # ==========================================
-# 3. Playlist-ის წაკითხვა
+# 3. YouTube ბმულის ნორმალიზაცია
 # ==========================================
 
-def read_playlist_worker(link):
+def normalize_youtube_link(link):
 
-    options = {
-        "quiet": True,
-        "no_warnings": True,
-        "extract_flat": True,
-        "skip_download": True,
-        "ignoreerrors": True,
-        "playlistend": 100
-    }
+    parsed = urlparse(link.strip())
+    params = parse_qs(parsed.query)
+
+    video_id = params.get("v", [None])[0]
+    playlist_id = params.get("list", [""])[0]
+
+    # Radio Mix (RD...) უნდა გადაიქცეს
+    # კონკრეტული ვიდეოს ბმულად.
+
+    if video_id and playlist_id.startswith("RD"):
+
+        return f"https://www.youtube.com/watch?v={video_id}"
+
+    return link.strip()
+
+
+# ==========================================
+# 4. ძველი სიმღერების გასუფთავება
+# ==========================================
+
+def clear_old_songs():
+
+    global checked_link
+
+    checked_link = None
+
+    songs_list.delete(0, tk.END)
+
+    download_button.config(state="disabled")
+
+    status_label.config(
+        text="ახალი ბმული ჩასმულია. შეამოწმე CHECK LINK-ით.",
+        fg="blue"
+    )
+
+
+def on_link_changed(*args):
+
+    global request_version
+    global checking
+
+    request_version += 1
+
+    clear_old_songs()
+
+    # თუ ძველი ბმულის შემოწმება ჯერ კიდევ მიმდინარეობს,
+    # ძველი შედეგი აღარ უნდა მივიღოთ.
+
+    if checking:
+
+        checking = False
+
+        progress.stop()
+        progress["mode"] = "determinate"
+
+        check_button.config(state="normal")
+
+
+# ==========================================
+# 5. Playlist-ის ან ვიდეოს წაკითხვა
+# ==========================================
+
+def read_playlist_worker(link, version):
 
     try:
 
+        normalized_link = normalize_youtube_link(link)
+
+        options = {
+            "quiet": True,
+            "no_warnings": True,
+            "extract_flat": True,
+            "skip_download": True,
+            "ignoreerrors": True,
+            "playlistend": 100
+        }
+
         with yt_dlp.YoutubeDL(options) as ydl:
-            info = ydl.extract_info(link, download=False)
+
+            info = ydl.extract_info(
+                normalized_link,
+                download=False
+            )
 
         if not info:
-            raise Exception("Playlist ვერ მოიძებნა.")
+            raise Exception("YouTube ბმული ვერ მოიძებნა.")
 
         entries = info.get("entries")
 
+        # თუ ჩვეულებრივი ვიდეოა,
+        # მხოლოდ ერთი სიმღერა გამოჩნდება.
+
         if entries is None:
-            entries = [info]
 
-        songs = [
-            item.get("title", "უცნობი სათაური")
-            for item in entries
-            if item
-        ]
+            songs = [
+                info.get("title", "უცნობი სათაური")
+            ]
 
-        events.put(("playlist", songs))
+        else:
+
+            songs = [
+                item.get("title", "უცნობი სათაური")
+                for item in entries
+                if item
+            ]
+
+        events.put(
+            ("playlist", version, link, songs)
+        )
 
     except Exception as error:
-        events.put(("error", str(error)))
 
+        events.put(
+            ("error", version, link, str(error))
+        )
+
+
+# ==========================================
+# 6. ბმულის შემოწმება
+# ==========================================
 
 def check_link():
 
-    link = link_entry.get().strip()
+    global checking
+
+    link = link_var.get().strip()
 
     if not valid_link(link):
+
         messagebox.showwarning(
             "ბმულის შეცდომა",
             "ჩასვი სწორი YouTube ვიდეოს ან Playlist-ის ბმული."
         )
+
         return
 
-    if busy:
+    if busy or checking:
         return
+
+    clear_old_songs()
+
+    checking = True
+
+    current_version = request_version
 
     check_button.config(state="disabled")
     download_button.config(state="disabled")
 
-    songs_list.delete(0, tk.END)
-
     status_label.config(
-        text="ვკითხულობ Playlist-ს...",
+        text="ვკითხულობ YouTube ბმულს...",
         fg="blue"
     )
 
+    progress.stop()
+    progress["value"] = 0
+    progress["mode"] = "indeterminate"
     progress.start(10)
 
     threading.Thread(
         target=read_playlist_worker,
-        args=(link,),
+        args=(link, current_version),
         daemon=True
     ).start()
 
 
 # ==========================================
-# 4. ბმულის ჩასმა
+# 7. ბმულის ჩასმა
 # ==========================================
 
 def paste_link():
 
     try:
+
         value = root.clipboard_get()
-        link_entry.delete(0, tk.END)
-        link_entry.insert(0, value)
+
+        link_var.set(value)
+
+        link_entry.icursor(tk.END)
 
     except tk.TclError:
+
         messagebox.showwarning(
             "ყურადღება",
             "ჯერ დააკოპირე YouTube ბმული."
@@ -158,7 +264,7 @@ def paste_link():
 
 
 # ==========================================
-# 5. ჩამოტვირთვის პროგრესი
+# 8. ჩამოტვირთვის პროგრესი
 # ==========================================
 
 def download_progress(data):
@@ -178,12 +284,15 @@ def download_progress(data):
     elif data["status"] == "finished":
 
         events.put(
-            ("progress", "აუდიო ჩამოიტვირთა, მიმდინარეობს MP3 გარდაქმნა...")
+            (
+                "progress",
+                "აუდიო ჩამოიტვირთა, მიმდინარეობს MP3 გარდაქმნა..."
+            )
         )
 
 
 # ==========================================
-# 6. YouTube აუდიოს MP3-ად მიღება
+# 9. YouTube აუდიოს MP3-ად მიღება
 # ==========================================
 
 def download_worker(link):
@@ -192,8 +301,11 @@ def download_worker(link):
 
         before = set(OUTPUT_FOLDER.glob("*.mp3"))
 
+        normalized_link = normalize_youtube_link(link)
+
         options = {
             "format": "bestaudio/best",
+
             "outtmpl": str(
                 OUTPUT_FOLDER / "%(title).150B [%(id)s].%(ext)s"
             ),
@@ -210,8 +322,12 @@ def download_worker(link):
 
             "progress_hooks": [download_progress],
 
-            "ignoreerrors": True,
-            "noplaylist": False,
+            "ignoreerrors": False,
+
+            "noplaylist": True if (
+                normalized_link != link
+            ) else False,
+
             "playlistend": 100,
 
             "quiet": True,
@@ -223,7 +339,8 @@ def download_worker(link):
         }
 
         with yt_dlp.YoutubeDL(options) as ydl:
-            ydl.download([link])
+
+            ydl.download([normalized_link])
 
         after = set(OUTPUT_FOLDER.glob("*.mp3"))
 
@@ -236,40 +353,54 @@ def download_worker(link):
     except Exception as error:
 
         events.put(
-            ("error", str(error))
+            ("download_error", str(error))
         )
 
 
 # ==========================================
-# 7. ჩამოტვირთვის დაწყება
+# 10. ჩამოტვირთვის დაწყება
 # ==========================================
 
 def start_download():
 
     global busy
 
-    link = link_entry.get().strip()
+    link = link_var.get().strip()
 
     if not valid_link(link):
+
         messagebox.showwarning(
             "ყურადღება",
             "ჯერ შეიყვანე სწორი YouTube ბმული."
         )
+
         return
 
-    if busy:
+    if busy or checking:
+        return
+
+    if not checked_link or checked_link != link:
+
+        messagebox.showwarning(
+            "ყურადღება",
+            "ჯერ დააჭირე CHECK LINK-ს და შეამოწმე ახალი ბმული."
+        )
+
         return
 
     if not songs_list.size():
+
         messagebox.showwarning(
             "ყურადღება",
-            "ჯერ დააჭირე CHECK LINK-ს."
+            "ამ ბმულზე სიმღერები არ მოიძებნა."
         )
+
         return
 
     answer = messagebox.askyesno(
         "დადასტურება",
-        "დაიწყოს Playlist-ის აუდიოს ჩამოტვირთვა და MP3-ად გარდაქმნა?"
+        "დაიწყოს ამ ბმულის აუდიოს ჩამოტვირთვა "
+        "და MP3-ად გარდაქმნა?"
     )
 
     if not answer:
@@ -279,6 +410,8 @@ def start_download():
 
     check_button.config(state="disabled")
     download_button.config(state="disabled")
+
+    link_entry.config(state="disabled")
 
     status_label.config(
         text="მიმდინარეობს ჩამოტვირთვა და გარდაქმნა...",
@@ -292,18 +425,20 @@ def start_download():
 
     threading.Thread(
         target=download_worker,
-        args=(link,),
+        args=(checked_link,),
         daemon=True
     ).start()
 
 
 # ==========================================
-# 8. შედეგების მიღება
+# 11. შედეგების მიღება
 # ==========================================
 
 def process_events():
 
     global busy
+    global checking
+    global checked_link
 
     try:
 
@@ -312,35 +447,65 @@ def process_events():
             event = events.get_nowait()
             kind = event[0]
 
+            # ----------------------------------
+            # Playlist / ვიდეოს შედეგი
+            # ----------------------------------
+
             if kind == "playlist":
+
+                version = event[1]
+                link = event[2]
+                songs = event[3]
+
+                # ძველი მოთხოვნის შედეგის უგულებელყოფა
+
+                if version != request_version:
+                    continue
+
+                if link != link_var.get().strip():
+                    continue
+
+                checking = False
 
                 progress.stop()
                 progress["value"] = 0
                 progress["mode"] = "determinate"
 
-                songs = event[1]
-
                 songs_list.delete(0, tk.END)
 
                 for index, title in enumerate(songs, 1):
+
                     songs_list.insert(
                         tk.END,
                         f"{index}. {title}"
                     )
 
+                checked_link = link if songs else None
+
                 status_label.config(
-                    text=f"მოიძებნა {len(songs)} ჩანაწერი",
-                    fg="green"
+                    text=f"მოიძებნა {len(songs)} სიმღერა",
+                    fg="green" if songs else "red"
                 )
 
                 check_button.config(state="normal")
+
                 download_button.config(
                     state="normal" if songs else "disabled"
                 )
 
+            # ----------------------------------
+            # ჩამოტვირთვის პროგრესი
+            # ----------------------------------
+
             elif kind == "progress":
 
-                status_label.config(text=event[1])
+                status_label.config(
+                    text=event[1]
+                )
+
+            # ----------------------------------
+            # ჩამოტვირთვა დასრულდა
+            # ----------------------------------
 
             elif kind == "finished":
 
@@ -349,8 +514,15 @@ def process_events():
                 progress.stop()
                 progress["mode"] = "determinate"
 
+                link_entry.config(state="normal")
                 check_button.config(state="normal")
-                download_button.config(state="normal")
+
+                download_button.config(
+                    state="normal"
+                    if checked_link == link_var.get().strip()
+                    and songs_list.size()
+                    else "disabled"
+                )
 
                 count = event[1]
 
@@ -366,15 +538,30 @@ def process_events():
                     "შეამოწმე საქაღალდე."
                 )
 
+            # ----------------------------------
+            # შეცდომა Playlist-ის შემოწმებისას
+            # ----------------------------------
+
             elif kind == "error":
 
-                busy = False
+                version = event[1]
+                link = event[2]
+                error_message = event[3]
+
+                if version != request_version:
+                    continue
+
+                if link != link_var.get().strip():
+                    continue
+
+                checking = False
+                checked_link = None
 
                 progress.stop()
                 progress["mode"] = "determinate"
 
                 check_button.config(state="normal")
-                download_button.config(state="normal")
+                download_button.config(state="disabled")
 
                 status_label.config(
                     text="დაფიქსირდა შეცდომა",
@@ -383,6 +570,37 @@ def process_events():
 
                 messagebox.showerror(
                     "შეცდომა",
+                    error_message[:1500]
+                )
+
+            # ----------------------------------
+            # შეცდომა ჩამოტვირთვისას
+            # ----------------------------------
+
+            elif kind == "download_error":
+
+                busy = False
+
+                progress.stop()
+                progress["mode"] = "determinate"
+
+                link_entry.config(state="normal")
+                check_button.config(state="normal")
+
+                download_button.config(
+                    state="normal"
+                    if checked_link == link_var.get().strip()
+                    and songs_list.size()
+                    else "disabled"
+                )
+
+                status_label.config(
+                    text="ჩამოტვირთვისას დაფიქსირდა შეცდომა",
+                    fg="red"
+                )
+
+                messagebox.showerror(
+                    "ჩამოტვირთვის შეცდომა",
                     event[1][:1500]
                 )
 
@@ -393,7 +611,7 @@ def process_events():
 
 
 # ==========================================
-# 9. მთავარი ფანჯარა
+# 12. მთავარი ფანჯარა
 # ==========================================
 
 root = tk.Tk()
@@ -401,6 +619,11 @@ root = tk.Tk()
 root.title(APP_TITLE)
 root.geometry("850x700")
 root.minsize(700, 600)
+
+
+# ბმულის ცვლადი
+
+link_var = tk.StringVar()
 
 
 # სათაური
@@ -425,11 +648,20 @@ tk.Label(
 
 link_entry = tk.Entry(
     root,
+    textvariable=link_var,
     width=90,
     font=("Arial", 10)
 )
 
 link_entry.pack(pady=10, ipady=7)
+
+
+# ბმულის ცვლილების მონიტორინგი
+
+link_var.trace_add(
+    "write",
+    on_link_changed
+)
 
 
 # PASTE
@@ -475,6 +707,7 @@ tk.Label(
 ).pack(pady=5)
 
 list_frame = tk.Frame(root)
+
 list_frame.pack(
     fill="both",
     expand=True,
@@ -497,7 +730,9 @@ songs_list.pack(
     expand=True
 )
 
-scrollbar.config(command=songs_list.yview)
+scrollbar.config(
+    command=songs_list.yview
+)
 
 
 # პროგრესი
@@ -537,7 +772,9 @@ tk.Label(
 ).pack(pady=10)
 
 
-# გაშვება
+# ==========================================
+# 13. პროგრამის გაშვება
+# ==========================================
 
 print("YouTube Music Converter მზადაა.")
 print("FFmpeg:", FFMPEG_PATH)
